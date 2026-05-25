@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GitHub Artifact Report Viewer</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0d1117; color: #c9d1d9; min-height: 100vh; }
+
+        .container { max-width: 900px; margin: 0 auto; padding: 40px 20px; }
+        h1 { font-size: 24px; margin-bottom: 8px; color: #f0f6fc; }
+        .subtitle { color: #8b949e; margin-bottom: 32px; font-size: 14px; }
+
+        .input-group { margin-bottom: 16px; }
+        .input-group label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; color: #c9d1d9; }
+        .input-group input { width: 100%; padding: 10px 12px; background: #161b22; border: 1px solid #30363d; border-radius: 6px; color: #c9d1d9; font-size: 14px; outline: none; }
+        .input-group input:focus { border-color: #58a6ff; box-shadow: 0 0 0 3px rgba(56,139,253,0.3); }
+        .input-group .hint { font-size: 12px; color: #8b949e; margin-top: 4px; }
+
+        .btn { padding: 10px 20px; background: #238636; color: #fff; border: none; border-radius: 6px; font-size: 14px; font-weight: 600; cursor: pointer; }
+        .btn:hover { background: #2ea043; }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+        .status { margin-top: 16px; padding: 12px 16px; border-radius: 6px; font-size: 14px; display: none; }
+        .status.error { display: block; background: #490202; border: 1px solid #f85149; color: #f85149; }
+        .status.loading { display: block; background: #0c2d6b; border: 1px solid #58a6ff; color: #58a6ff; }
+        .status.success { display: block; background: #0d2818; border: 1px solid #3fb950; color: #3fb950; }
+
+        .file-list { margin-top: 24px; }
+        .file-list h2 { font-size: 18px; margin-bottom: 12px; color: #f0f6fc; }
+        .file-item { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #161b22; border: 1px solid #30363d; border-radius: 6px; margin-bottom: 8px; cursor: pointer; transition: border-color 0.15s; }
+        .file-item:hover { border-color: #58a6ff; }
+        .file-item .name { font-size: 14px; font-family: monospace; word-break: break-all; }
+        .file-item .badge { font-size: 11px; padding: 2px 8px; border-radius: 12px; background: #1f6feb; color: #fff; margin-left: 8px; white-space: nowrap; }
+
+        .report-frame-container { margin-top: 24px; display: none; }
+        .report-frame-container h2 { font-size: 18px; margin-bottom: 12px; color: #f0f6fc; }
+        .frame-toolbar { display: flex; gap: 8px; margin-bottom: 8px; }
+        .frame-toolbar .btn { padding: 6px 14px; font-size: 13px; background: #21262d; border: 1px solid #30363d; }
+        .frame-toolbar .btn:hover { background: #30363d; }
+
+        iframe { width: 100%; height: 80vh; border: 1px solid #30363d; border-radius: 6px; background: #fff; }
+
+        .token-toggle { font-size: 13px; color: #58a6ff; cursor: pointer; margin-bottom: 16px; display: inline-block; }
+        .token-toggle:hover { text-decoration: underline; }
+        .token-section { display: none; }
+        .token-section.show { display: block; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>GitHub Artifact Report Viewer</h1>
+        <p class="subtitle">Paste a GitHub Actions artifact URL to view HTML reports inside it.</p>
+
+        <div class="input-group">
+            <label for="artifactUrl">Artifact URL</label>
+            <input type="text" id="artifactUrl" placeholder="https://github.com/owner/repo/actions/runs/123456/artifacts/789012">
+        </div>
+
+        <span class="token-toggle" onclick="document.querySelector('.token-section').classList.toggle('show')">
+            + GitHub Token (required for private repos)
+        </span>
+
+        <div class="token-section">
+            <div class="input-group">
+                <label for="ghToken">GitHub Personal Access Token</label>
+                <input type="password" id="ghToken" placeholder="ghp_xxxxxxxxxxxx">
+                <p class="hint">Needs <code>actions:read</code> scope. Token is only used client-side and never sent anywhere else.</p>
+            </div>
+        </div>
+
+        <button class="btn" id="fetchBtn" onclick="fetchArtifact()">Fetch &amp; View Report</button>
+
+        <div class="status" id="status"></div>
+
+        <div class="file-list" id="fileList"></div>
+
+        <div class="report-frame-container" id="reportContainer">
+            <h2 id="reportTitle">Report</h2>
+            <div class="frame-toolbar">
+                <button class="btn" onclick="openInNewTab()">Open in New Tab</button>
+                <button class="btn" onclick="closeReport()">Close</button>
+            </div>
+            <iframe id="reportFrame" sandbox="allow-scripts allow-same-origin"></iframe>
+        </div>
+    </div>
+
+    <script>
+        let extractedFiles = {};
+        let currentBlobUrl = null;
+
+        function setStatus(msg, type) {
+            const el = document.getElementById('status');
+            el.textContent = msg;
+            el.className = 'status ' + type;
+        }
+
+        function parseArtifactUrl(url) {
+            const match = url.match(/github\.com\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/artifacts\/(\d+)/);
+            if (!match) return null;
+            return { owner: match[1], repo: match[2], runId: match[3], artifactId: match[4] };
+        }
+
+        async function fetchArtifact() {
+            const url = document.getElementById('artifactUrl').value.trim();
+            const token = document.getElementById('ghToken').value.trim();
+            const btn = document.getElementById('fetchBtn');
+
+            if (!url) { setStatus('Please enter an artifact URL.', 'error'); return; }
+
+            const parsed = parseArtifactUrl(url);
+            if (!parsed) { setStatus('Invalid URL format. Expected: https://github.com/owner/repo/actions/runs/.../artifacts/...', 'error'); return; }
+
+            btn.disabled = true;
+            setStatus('Fetching artifact from GitHub API...', 'loading');
+
+            try {
+                const apiUrl = 'https://api.github.com/repos/' + parsed.owner + '/' + parsed.repo + '/actions/artifacts/' + parsed.artifactId + '/zip';
+                const headers = { 'Accept': 'application/vnd.github+json' };
+                if (token) headers['Authorization'] = 'Bearer ' + token;
+
+                const resp = await fetch(apiUrl, { headers: headers });
+
+                if (!resp.ok) {
+                    if (resp.status === 401 || resp.status === 403) {
+                        throw new Error('Authentication failed. Provide a valid GitHub token with actions:read scope.');
+                    }
+                    if (resp.status === 410) {
+                        throw new Error('Artifact has expired and is no longer available.');
+                    }
+                    throw new Error('GitHub API returned ' + resp.status + ': ' + resp.statusText);
+                }
+
+                setStatus('Downloading and unzipping artifact...', 'loading');
+                const blob = await resp.blob();
+                const zip = await JSZip.loadAsync(blob);
+
+                extractedFiles = {};
+                const fileListEl = document.getElementById('fileList');
+                fileListEl.innerHTML = '<h2>Files in Artifact</h2>';
+
+                const htmlFiles = [];
+                const otherFiles = [];
+
+                zip.forEach(function(path, entry) {
+                    if (!entry.dir) {
+                        extractedFiles[path] = entry;
+                        if (path.toLowerCase().endsWith('.html') || path.toLowerCase().endsWith('.htm')) {
+                            htmlFiles.push(path);
+                        } else {
+                            otherFiles.push(path);
+                        }
+                    }
+                });
+
+                const sortedFiles = htmlFiles.sort().concat(otherFiles.sort());
+
+                if (sortedFiles.length === 0) {
+                    setStatus('Artifact is empty.', 'error');
+                    btn.disabled = false;
+                    return;
+                }
+
+                sortedFiles.forEach(function(path) {
+                    var isHtml = path.toLowerCase().endsWith('.html') || path.toLowerCase().endsWith('.htm');
+                    var item = document.createElement('div');
+                    item.className = 'file-item';
+                    item.onclick = function() { viewFile(path); };
+
+                    var nameSpan = document.createElement('span');
+                    nameSpan.className = 'name';
+                    nameSpan.textContent = path;
+                    item.appendChild(nameSpan);
+
+                    if (isHtml) {
+                        var badge = document.createElement('span');
+                        badge.className = 'badge';
+                        badge.textContent = 'HTML Report';
+                        item.appendChild(badge);
+                    }
+
+                    fileListEl.appendChild(item);
+                });
+
+                setStatus('Found ' + sortedFiles.length + ' file(s), ' + htmlFiles.length + ' HTML report(s).', 'success');
+
+                if (htmlFiles.length > 0) {
+                    viewFile(htmlFiles[0]);
+                }
+
+            } catch (err) {
+                setStatus(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        async function viewFile(path) {
+            var entry = extractedFiles[path];
+            if (!entry) return;
+
+            if (currentBlobUrl) {
+                URL.revokeObjectURL(currentBlobUrl);
+                currentBlobUrl = null;
+            }
+
+            var isHtml = path.toLowerCase().endsWith('.html') || path.toLowerCase().endsWith('.htm');
+
+            if (isHtml) {
+                var htmlContent = await entry.async('string');
+
+                // Rewrite relative CSS/JS/image references to blob URLs
+                var resourceUrls = [];
+                for (var filePath in extractedFiles) {
+                    if (filePath === path) continue;
+                    var ext = filePath.split('.').pop().toLowerCase();
+                    var mimeTypes = {
+                        'css': 'text/css', 'js': 'application/javascript',
+                        'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
+                        'gif': 'image/gif', 'svg': 'image/svg+xml', 'ico': 'image/x-icon',
+                        'json': 'application/json', 'woff': 'font/woff', 'woff2': 'font/woff2',
+                        'ttf': 'font/ttf', 'eot': 'application/vnd.ms-fontobject'
+                    };
+                    var mime = mimeTypes[ext] || 'application/octet-stream';
+                    var data = await extractedFiles[filePath].async('blob');
+                    var blobUrl = URL.createObjectURL(new Blob([data], { type: mime }));
+                    resourceUrls.push({ blobUrl: blobUrl });
+
+                    var fileName = filePath.split('/').pop();
+                    var escaped = filePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    htmlContent = htmlContent.replace(new RegExp('(src|href)=["\'](\\.\\/)?' + escaped + '["\']', 'g'), '$1="' + blobUrl + '"');
+
+                    if (fileName !== filePath) {
+                        var escapedName = fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        htmlContent = htmlContent.replace(new RegExp('(src|href)=["\'](\\.\\/)?' + escapedName + '["\']', 'g'), '$1="' + blobUrl + '"');
+                    }
+                }
+
+                var htmlBlob = new Blob([htmlContent], { type: 'text/html' });
+                currentBlobUrl = URL.createObjectURL(htmlBlob);
+            } else {
+                var rawData = await entry.async('blob');
+                currentBlobUrl = URL.createObjectURL(rawData);
+            }
+
+            document.getElementById('reportTitle').textContent = path;
+            document.getElementById('reportFrame').src = currentBlobUrl;
+            document.getElementById('reportContainer').style.display = 'block';
+            document.getElementById('reportContainer').scrollIntoView({ behavior: 'smooth' });
+        }
+
+        function openInNewTab() {
+            if (currentBlobUrl) window.open(currentBlobUrl, '_blank');
+        }
+
+        function closeReport() {
+            document.getElementById('reportContainer').style.display = 'none';
+            document.getElementById('reportFrame').src = 'about:blank';
+            if (currentBlobUrl) { URL.revokeObjectURL(currentBlobUrl); currentBlobUrl = null; }
+        }
+
+        document.getElementById('artifactUrl').addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') fetchArtifact();
+        });
+
+        // Persist token in localStorage
+        var savedToken = localStorage.getItem('gh_artifact_token');
+        if (savedToken) {
+            document.getElementById('ghToken').value = savedToken;
+            document.querySelector('.token-section').classList.add('show');
+        }
+        document.getElementById('ghToken').addEventListener('change', function(e) {
+            if (e.target.value) localStorage.setItem('gh_artifact_token', e.target.value);
+            else localStorage.removeItem('gh_artifact_token');
+        });
+    </script>
+</body>
+</html>
